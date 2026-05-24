@@ -864,6 +864,38 @@ def compute_not_in_topk_mask(
     return ~in_topk
 
 
+def compute_opd_disagreement_mask(
+    actor_logits_k: torch.FloatTensor,
+    actor_logsumexp: torch.FloatTensor,
+    ref_logits_k: torch.FloatTensor,
+    ref_logsumexp: torch.FloatTensor,
+    log_prob: torch.FloatTensor,
+    ref_log_prob: torch.FloatTensor,
+    threshold: float,
+) -> tuple[torch.BoolTensor, torch.BoolTensor, torch.FloatTensor]:
+    """Compute OPD disagreement masks from student/teacher joint log-probability.
+
+    A top-k candidate is disagreeing when:
+        log(P_s(x_i|c) * P_t(x_i|c)) - log(P_s(x_s|c) * P_t(x_s|c)) > threshold
+
+    Returns:
+        token_mask: shape (batch, response), True if any top-k candidate disagrees.
+        topk_element_mask: shape (batch, response, k), True for disagreeing candidates.
+        joint_delta: shape (batch, response, k), candidate joint score minus sampled joint score.
+    """
+    assert actor_logits_k.shape == ref_logits_k.shape
+    assert actor_logsumexp.shape == ref_logsumexp.shape == log_prob.shape == ref_log_prob.shape
+
+    actor_log_probs_k = actor_logits_k - actor_logsumexp.unsqueeze(-1)
+    ref_log_probs_k = ref_logits_k - ref_logsumexp.unsqueeze(-1)
+    candidate_joint_log_prob = actor_log_probs_k + ref_log_probs_k
+    sampled_joint_log_prob = (log_prob + ref_log_prob).unsqueeze(-1)
+    joint_delta = candidate_joint_log_prob - sampled_joint_log_prob
+    topk_element_mask = joint_delta > threshold
+    token_mask = topk_element_mask.any(dim=-1)
+    return token_mask, topk_element_mask, joint_delta
+
+
 def compute_memory_efficient_kl(
     actor_logits_k: torch.FloatTensor,
     actor_logsumexp: torch.FloatTensor,
@@ -878,6 +910,7 @@ def compute_memory_efficient_kl(
     ref_log_prob: torch.FloatTensor = None,
     norm_to_one_for_kl: bool = True,
     clip_log_ratio: bool = False,
+    topk_element_mask: torch.BoolTensor = None,
 ) -> tuple:
     """Memory-efficient KL computation using pre-gathered logits.
 
@@ -903,6 +936,8 @@ def compute_memory_efficient_kl(
         sampled_indices: Sampled token indices (responses), shape (batch, response).
         log_prob: Current actor log prob at sampled token, shape (batch, response).
         ref_log_prob: Ref log prob at sampled token, shape (batch, response).
+        topk_element_mask: Optional mask over top-k entries, shape (batch, response, k).
+            Masked-out entries do not contribute to the head KL term.
 
     Returns:
         L1: Head term (exact KL over top-K), shape (batch, response).
@@ -917,6 +952,9 @@ def compute_memory_efficient_kl(
     assert ref_logits_k.shape == (batch, response, k)
     assert actor_logsumexp.shape == (batch, response)
     assert ref_logsumexp.shape == (batch, response)
+    if topk_element_mask is not None:
+        assert topk_element_mask.shape == (batch, response, k)
+        topk_element_mask = topk_element_mask.to(device=actor_logits_k.device, dtype=torch.bool)
 
     if use_tail_sampling:
         assert sampled_indices is not None
@@ -997,9 +1035,17 @@ def compute_memory_efficient_kl(
             # union support: top-k + sampled(outside top-k only)
             actor_logits_union = torch.cat([actor_logits_k, actor_extra], dim=-1)  # (B, T, K+1)
             ref_logits_union = torch.cat([ref_logits_k, ref_extra], dim=-1)        # (B, T, K+1)
+            actor_logits_union_for_l1 = actor_logits_union
+            ref_logits_union_for_l1 = ref_logits_union
+            if topk_element_mask is not None:
+                extra_mask = torch.ones_like(not_in_topk, dtype=torch.bool).unsqueeze(-1)
+                union_mask = torch.cat([topk_element_mask, extra_mask], dim=-1)
+                neg_inf = torch.finfo(actor_logits_union.dtype).min
+                actor_logits_union_for_l1 = actor_logits_union.masked_fill(~union_mask, neg_inf)
+                ref_logits_union_for_l1 = ref_logits_union.masked_fill(~union_mask, neg_inf)
 
-            student_log_probs_norm = torch.nn.functional.log_softmax(actor_logits_union, dim=-1)
-            teacher_log_probs_norm = torch.nn.functional.log_softmax(ref_logits_union, dim=-1)
+            student_log_probs_norm = torch.nn.functional.log_softmax(actor_logits_union_for_l1, dim=-1)
+            teacher_log_probs_norm = torch.nn.functional.log_softmax(ref_logits_union_for_l1, dim=-1)
             student_probs_norm = student_log_probs_norm.exp()
 
             if clip_log_ratio:
@@ -1011,9 +1057,25 @@ def compute_memory_efficient_kl(
             L1 = (student_probs_norm[..., :-1] * diff[..., :-1]).sum(dim=-1)
 
             # sampled-token contribution (only nonzero when sampled not in top-k)
-            L2 = student_probs_norm[..., -1] * diff[..., -1]
+            if topk_element_mask is not None:
+                student_log_probs_norm_tail = torch.nn.functional.log_softmax(actor_logits_union, dim=-1)
+                teacher_log_probs_norm_tail = torch.nn.functional.log_softmax(ref_logits_union, dim=-1)
+                if clip_log_ratio:
+                    diff_tail = torch.clamp(
+                        student_log_probs_norm_tail - teacher_log_probs_norm_tail, min=-5.0, max=5.0
+                    )
+                else:
+                    diff_tail = student_log_probs_norm_tail - teacher_log_probs_norm_tail
+                L2 = student_log_probs_norm_tail.exp()[..., -1] * diff_tail[..., -1]
+            else:
+                L2 = student_probs_norm[..., -1] * diff[..., -1]
 
         else:
+            if topk_element_mask is not None:
+                neg_inf = torch.finfo(actor_logits_k.dtype).min
+                actor_logits_k = actor_logits_k.masked_fill(~topk_element_mask, neg_inf)
+                ref_logits_k = ref_logits_k.masked_fill(~topk_element_mask, neg_inf)
+
             teacher_log_probs_norm = torch.nn.functional.log_softmax(ref_logits_k, dim=-1)
             student_log_probs_norm = torch.nn.functional.log_softmax(actor_logits_k, dim=-1)
             student_probs_norm = torch.exp(student_log_probs_norm)
@@ -1031,9 +1093,12 @@ def compute_memory_efficient_kl(
         p_k = torch.exp(log_p_k)
         if clip_log_ratio:
             diff = torch.clamp(log_p_k - log_q_k, min=-5.0, max=5.0)
-            L1 = (p_k * diff).sum(dim=-1)
         else:
-            L1 = (p_k * (log_p_k - log_q_k)).sum(dim=-1)
+            diff = log_p_k - log_q_k
+        if topk_element_mask is not None:
+            diff = diff.masked_fill(~topk_element_mask, 0.0)
+            p_k = p_k.masked_fill(~topk_element_mask, 0.0)
+        L1 = (p_k * diff).sum(dim=-1)
         
         # tail sampling correction
         if use_tail_sampling:
@@ -1048,4 +1113,3 @@ def compute_memory_efficient_kl(
 
     
     return L1, L2, not_in_topk_ratio
-

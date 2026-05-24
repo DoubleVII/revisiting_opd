@@ -36,6 +36,9 @@ python3 -m verl.trainer.main_ppo_multitask \
     +actor_rollout_ref.actor.use_kl_iw=False \
     +actor_rollout_ref.actor.kl_iw_clip_lower=0 \
     +actor_rollout_ref.actor.kl_iw_clip_upper=10 \
+    +actor_rollout_ref.actor.opd_disagreement_kl_mask=False \
+    +actor_rollout_ref.actor.opd_disagreement_threshold=1.0 \
+    +actor_rollout_ref.actor.opd_disagreement_topk_only=False \
     actor_rollout_ref.rollout.top_p=0.9 \
     actor_rollout_ref.ref.model.path=${MATH_TEACHER} \
     data.train_files=${TRAIN_DATA} \

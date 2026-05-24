@@ -202,6 +202,9 @@ python3 -m verl.trainer.main_ppo_multitask \
     +actor_rollout_ref.actor.norm_to_one_for_kl=True \
     +actor_rollout_ref.actor.clip_log_ratio=False \
     +actor_rollout_ref.actor.opd_mask_special_tokens=False \
+    +actor_rollout_ref.actor.opd_disagreement_kl_mask=False \
+    +actor_rollout_ref.actor.opd_disagreement_threshold=1.0 \
+    +actor_rollout_ref.actor.opd_disagreement_topk_only=False \
     +actor_rollout_ref.actor.entropy_top_ratio=0.2 \
     actor_rollout_ref.actor.use_kl_loss=True \
     actor_rollout_ref.actor.kl_loss_coef=1 \
@@ -218,6 +221,9 @@ python3 -m verl.trainer.main_ppo_multitask \
 | `+actor_rollout_ref.actor.kl_topk_source` | `ref` | Whose top-K indices to use: `ref` (teacher) or `actor` (student) |
 | `+actor_rollout_ref.actor.norm_to_one_for_kl` | `True` | Normalize the top-K probability slice to sum to 1 before KL computation |
 | `+actor_rollout_ref.actor.clip_log_ratio` | `False` | Whether to clip log-probability ratios in KL |
+| `+actor_rollout_ref.actor.opd_disagreement_kl_mask` | `False` | Only apply top-K KL at tokens where student/teacher joint probability prefers a top-K candidate over the sampled token |
+| `+actor_rollout_ref.actor.opd_disagreement_threshold` | `1.0` | Joint log-probability margin required to mark a token/candidate as disagreement |
+| `+actor_rollout_ref.actor.opd_disagreement_topk_only` | `False` | If enabled, compute the top-K KL only over candidates that exceed the disagreement threshold |
 | `+actor_rollout_ref.actor.entropy_top_ratio` | `0.2` | Only train on the top 20% highest-entropy tokens per sample (entropy-based masking) |
 | `actor_rollout_ref.actor.use_kl_loss` | `True` | Enable the KL loss term in the actor update |
 | `actor_rollout_ref.actor.kl_loss_coef` | `1` | Weight of the KL loss |

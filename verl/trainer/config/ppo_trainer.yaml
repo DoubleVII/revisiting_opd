@@ -62,6 +62,9 @@ actor_rollout_ref:
     use_torch_compile: True # False to disable torch compile
     kl_loss_coef: 0.001 # for grpo
     kl_loss_type: low_var_kl # for grpo
+    opd_disagreement_kl_mask: False
+    opd_disagreement_threshold: 1.0
+    opd_disagreement_topk_only: False
     ppo_epochs: 1
     shuffle: False
     ulysses_sequence_parallel_size: 1 # sp size

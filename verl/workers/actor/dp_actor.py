@@ -31,7 +31,7 @@ import verl.utils.torch_functional as verl_F
 from verl import DataProto
 from verl.trainer.ppo.core_algos import (
     agg_loss, compute_policy_loss, compute_policy_loss_gspo, kl_penalty,
-    compute_memory_efficient_kl,
+    compute_memory_efficient_kl, compute_opd_disagreement_mask,
 )
 from verl.utils.debug import GPUMemoryLogger
 from verl.utils.device import get_device_name, get_torch_device, is_cuda_available, is_npu_available
@@ -1178,7 +1178,7 @@ class DataParallelPPOActor(BasePPOActor):
                 select_keys.extend(["ref_logits_k", "ref_logsumexp", "ref_topk_indices"])
                 if kl_topk_source == "actor":
                     select_keys.append("actor_topk_indices")
-                if self.config.get("kl_use_tail_sampling", False):
+                if self.config.get("kl_use_tail_sampling", False) or self.config.get("opd_disagreement_kl_mask", False):
                     select_keys.append("ref_log_prob")
             else:
                 select_keys.append("ref_log_prob")
@@ -1317,6 +1317,42 @@ class DataParallelPPOActor(BasePPOActor):
                             if kl_topk is not None and kl_topk > 0:
                                 # Memory-efficient top-k KL
                                 use_tail_sampling = self.config.get("kl_use_tail_sampling", False)
+                                opd_disagreement_topk_mask = None
+                                if self.config.get("opd_disagreement_kl_mask", False):
+                                    if kl_loss_type != "full_reverse":
+                                        raise ValueError("OPD disagreement KL mask is only supported for full_reverse KL.")
+                                    if "ref_log_prob" not in data:
+                                        raise ValueError("OPD disagreement KL mask requires ref_log_prob in the batch.")
+
+                                    threshold = self.config.get("opd_disagreement_threshold", 1.0)
+                                    disagreement_token_mask, disagreement_topk_mask, _ = compute_opd_disagreement_mask(
+                                        actor_logits_k=actor_logits_k,
+                                        actor_logsumexp=actor_logsumexp,
+                                        ref_logits_k=data["ref_logits_k"],
+                                        ref_logsumexp=data["ref_logsumexp"],
+                                        log_prob=log_prob,
+                                        ref_log_prob=data["ref_log_prob"],
+                                        threshold=threshold,
+                                    )
+                                    active_kl_mask = kl_mask.bool()
+                                    valid_topk_mask = active_kl_mask.unsqueeze(-1)
+                                    topk_denominator = valid_topk_mask.expand_as(disagreement_topk_mask).sum()
+                                    kept_topk = (disagreement_topk_mask & valid_topk_mask).sum()
+                                    kept_tokens = (disagreement_token_mask & active_kl_mask).sum()
+                                    valid_tokens = active_kl_mask.sum()
+
+                                    kl_mask = kl_mask * disagreement_token_mask.to(dtype=kl_mask.dtype)
+                                    metrics["actor/opd_disagreement_token_ratio"] = (
+                                        kept_tokens.float() / valid_tokens.clamp_min(1).float()
+                                    ).detach().item()
+                                    metrics["actor/opd_disagreement_topk_ratio"] = (
+                                        kept_topk.float() / topk_denominator.clamp_min(1).float()
+                                    ).detach().item()
+                                    metrics["actor/opd_disagreement_kept_tokens"] = kept_tokens.detach().item()
+
+                                    if self.config.get("opd_disagreement_topk_only", False):
+                                        opd_disagreement_topk_mask = disagreement_topk_mask
+
                                 tail_kwargs = {}
                                 if use_tail_sampling:
                                     topk_idx_for_tail = (
@@ -1340,6 +1376,7 @@ class DataParallelPPOActor(BasePPOActor):
                                     norm_to_one_for_kl=self.config.get("norm_to_one_for_kl", True),
                                     clip_log_ratio=self.config.get("clip_log_ratio", False),
                                     sampled_indices=responses,
+                                    topk_element_mask=opd_disagreement_topk_mask,
                                     **tail_kwargs,
                                 )
                                 if use_kl_iw:

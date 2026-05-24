@@ -600,6 +600,49 @@ class AppWorldEnvironmentManager(EnvironmentManagerBase):
         return postprocess_text_obs
 
 
+class NaiveEnvironmentManager(EnvironmentManagerBase):
+    """
+    EnvironmentManager for NaiveEnv — single-turn, no domain logic.
+    """
+    def __init__(self, envs, projection_f, config):
+        super().__init__(envs, projection_f, config)
+
+    def reset(self, kwargs) -> Tuple[Dict[str, Any], List[Dict]]:
+        obs, infos = self.envs.reset(kwargs=kwargs)
+        self.tasks = obs
+
+        observations = {
+            "text": self.build_text_obs(obs),
+            "image": None,
+            "anchor": obs.copy()
+        }
+        return observations, infos
+
+    def step(self, text_actions: List[str]):
+        actions, valids = self.projection_f(text_actions)
+        next_obs, rewards, dones, infos = self.envs.step(actions)
+        next_observations = {
+            "text": None,
+            "image": None,
+            "anchor": None
+        }
+        for i, info in enumerate(infos):
+            info["is_action_valid"] = to_numpy(valids[i])
+        rewards = to_numpy(rewards)
+        dones = to_numpy(dones)
+        return next_observations, rewards, dones, infos
+
+    def build_text_obs(self, text_obs: List[str]) -> List[str]:
+        postprocess_text_obs = []
+        for i in range(len(text_obs)):
+            obs_i = NAIVE_TEMPLATE.format(task_description=text_obs[i])
+            postprocess_text_obs.append(obs_i)
+        return postprocess_text_obs
+
+    def success_evaluator(self, *args, **kwargs) -> Dict[str, np.ndarray]:
+        return {}
+
+
 class MathEnvironmentManager(EnvironmentManagerBase):
     """
     EnvironmentManager for MathEnv.
@@ -768,6 +811,15 @@ def make_envs(config):
         projection_f = partial(appworld_projection)
         envs = AppWorldEnvironmentManager(_envs, projection_f, config)
         val_envs = AppWorldEnvironmentManager(_val_envs, projection_f, config)
+        return envs, val_envs
+    elif "naive" in config.env.env_name.lower():
+        from agent_system.environments.env_package.naive import build_naive_envs, naive_projection
+        _envs = build_naive_envs(seed=config.env.seed, env_num=config.data.train_batch_size, group_n=group_n, is_train=True)
+        _val_envs = build_naive_envs(seed=config.env.seed + 1000, env_num=config.data.val_batch_size, group_n=1, is_train=False)
+
+        projection_f = partial(naive_projection)
+        envs = NaiveEnvironmentManager(_envs, projection_f, config)
+        val_envs = NaiveEnvironmentManager(_val_envs, projection_f, config)
         return envs, val_envs
     elif "math" in config.env.env_name.lower():
         from agent_system.environments.env_package.math import build_math_envs, math_projection

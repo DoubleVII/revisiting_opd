@@ -8,7 +8,6 @@
 **/*.tar.gz
 **/playground
 **/wandb
-models/
 ckpts/
 alfworld_zip/
 tensorboard_log/

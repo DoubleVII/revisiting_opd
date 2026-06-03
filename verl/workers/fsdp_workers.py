@@ -1002,6 +1002,104 @@ class ActorRolloutRefWorker(Worker):
         return output
 
     @register(dispatch_mode=Dispatch.DP_COMPUTE_PROTO)
+    def compute_current_log_prob_as_ref(self, data: DataProto):
+        """Compute ref_log_prob from the current actor policy for OPSD dynamic teacher."""
+        with torch.no_grad():
+            result = self.compute_log_prob(data)
+        return DataProto.from_dict(tensors={"ref_log_prob": result.batch["old_log_probs"]})
+
+    @register(dispatch_mode=Dispatch.DP_COMPUTE_PROTO)
+    def compute_current_log_prob_with_logits_as_ref(self, data: DataProto):
+        """Compute current actor top-k logits using ref_* tensor names."""
+        assert self._is_actor
+        if self._is_offload_param:
+            load_fsdp_model_to_gpu(self.actor_module_fsdp)
+
+        data = data.to(get_torch_device().current_device())
+        kl_topk_k = data.meta_info.pop("kl_topk_k")
+        data.meta_info["micro_batch_size"] = self.config.rollout.log_prob_micro_batch_size_per_gpu
+        data.meta_info["temperature"] = self.config.rollout.temperature
+        data.meta_info["max_token_len"] = self.config.rollout.log_prob_max_token_len_per_gpu
+        data.meta_info["use_dynamic_bsz"] = self.config.rollout.log_prob_use_dynamic_bsz
+
+        with self.ulysses_sharding_manager:
+            data = self.ulysses_sharding_manager.preprocess_data(data)
+            with torch.no_grad():
+                ref_log_prob, _, ref_kl_inputs = self.actor.compute_log_prob_with_logits(
+                    data=data,
+                    kl_topk_k=kl_topk_k,
+                )
+            output_tensors = {
+                "ref_log_prob": ref_log_prob,
+                "ref_logits_k": ref_kl_inputs["logits_k"],
+                "ref_logsumexp": ref_kl_inputs["logsumexp"],
+            }
+            if ref_kl_inputs["topk_indices"] is not None:
+                output_tensors["ref_topk_indices"] = ref_kl_inputs["topk_indices"]
+            output = DataProto.from_dict(tensors=output_tensors)
+            output = self.ulysses_sharding_manager.postprocess_data(output)
+
+        output = output.to("cpu")
+
+        if self.world_size > 1 and fsdp_version(self.actor.actor_module) == 1:
+            self.actor.actor_module._handle.reshard(True)
+
+        if self._is_offload_param:
+            offload_fsdp_model_to_cpu(self.actor_module_fsdp)
+
+        return output
+
+    @register(dispatch_mode=Dispatch.DP_COMPUTE_PROTO)
+    def compute_current_log_prob_at_indices_as_ref(self, data: DataProto):
+        """Gather current actor logits at externally supplied top-k indices."""
+        assert self._is_actor
+        if self._is_offload_param:
+            load_fsdp_model_to_gpu(self.actor_module_fsdp)
+
+        data = data.to(get_torch_device().current_device())
+        topk_indices = data.batch["kl_topk_indices"]
+        data.meta_info["micro_batch_size"] = self.config.rollout.log_prob_micro_batch_size_per_gpu
+        data.meta_info["temperature"] = self.config.rollout.temperature
+        data.meta_info["max_token_len"] = self.config.rollout.log_prob_max_token_len_per_gpu
+        data.meta_info["use_dynamic_bsz"] = self.config.rollout.log_prob_use_dynamic_bsz
+
+        with self.ulysses_sharding_manager:
+            data = self.ulysses_sharding_manager.preprocess_data(data)
+            with torch.no_grad():
+                ref_log_prob, ref_kl_inputs = self.actor.compute_log_prob_at_indices(
+                    data=data,
+                    topk_indices=topk_indices,
+                )
+            output = DataProto.from_dict(tensors={
+                "ref_log_prob": ref_log_prob,
+                "ref_logits_k": ref_kl_inputs["logits_k"],
+                "ref_logsumexp": ref_kl_inputs["logsumexp"],
+                "ref_topk_indices": ref_kl_inputs["topk_indices"],
+            })
+            output = self.ulysses_sharding_manager.postprocess_data(output)
+
+        output = output.to("cpu")
+
+        if self.world_size > 1 and fsdp_version(self.actor.actor_module) == 1:
+            self.actor.actor_module._handle.reshard(True)
+
+        if self._is_offload_param:
+            offload_fsdp_model_to_cpu(self.actor_module_fsdp)
+
+        return output
+
+    @register(dispatch_mode=Dispatch.DP_COMPUTE_PROTO)
+    def compute_current_log_prob_with_topk_as_ref(self, data: DataProto):
+        """Compute current actor top-k log probs using OPD top-k ref names."""
+        with torch.no_grad():
+            result = self.compute_log_prob_with_topk(data)
+        return DataProto.from_dict(tensors={
+            "ref_log_prob": result.batch["old_log_probs"],
+            "teacher_topk_indices": result.batch["teacher_topk_indices"],
+            "teacher_topk_log_probs": result.batch["teacher_topk_log_probs"],
+        })
+
+    @register(dispatch_mode=Dispatch.DP_COMPUTE_PROTO)
     def compute_log_prob_for_topk_indices(self, data: DataProto):
         """Compute student's log probs for teacher's top-k token indices.
         

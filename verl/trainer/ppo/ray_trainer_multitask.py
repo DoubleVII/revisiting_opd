@@ -54,6 +54,12 @@ from verl.trainer.ppo.metric_utils import (
     compute_timing_metrics,
     process_validation_metrics,
 )
+from verl.trainer.ppo.opsd_utils import (
+    attach_opsd_metadata,
+    build_opsd_teacher_batch,
+    opsd_enabled,
+    opsd_fixed_teacher,
+)
 from verl.trainer.ppo.reward import compute_reward, compute_reward_async
 from verl.utils.checkpoint.checkpoint_manager import find_latest_ckpt_path
 from verl.utils.metric import (
@@ -499,7 +505,9 @@ class RayPPOTrainer:
 
         self.role_worker_mapping = role_worker_mapping
         self.resource_pool_manager = resource_pool_manager
-        self.use_reference_policy = Role.RefPolicy in role_worker_mapping
+        self.use_reference_policy = Role.RefPolicy in role_worker_mapping or (
+            opsd_enabled(config) and not opsd_fixed_teacher(config)
+        )
         self.use_rm = Role.RewardModel in role_worker_mapping
         self.ray_worker_group_cls = ray_worker_group_cls
         self.device_name = device_name
@@ -619,6 +627,12 @@ class RayPPOTrainer:
 
         if config.algorithm.use_kl_in_reward and config.actor_rollout_ref.actor.use_kl_loss:
             print("NOTICE: You have both enabled in-reward kl and kl loss.")
+
+        if opsd_enabled(config):
+            if config.actor_rollout_ref.model.get("lora_rank", 0) > 0:
+                raise ValueError("OPSD in verl uses native actor/ref policies and does not support PEFT/LoRA.")
+            if not config.actor_rollout_ref.actor.use_kl_loss:
+                raise ValueError("OPSD requires actor_rollout_ref.actor.use_kl_loss=True to reuse the OPD KL loss.")
 
         # critic
         if self.use_critic and not config.critic.use_dynamic_bsz:
@@ -1076,7 +1090,7 @@ class RayPPOTrainer:
             self.resource_pool_to_cls[resource_pool]["critic"] = critic_cls
 
         # create reference policy if needed
-        if self.use_reference_policy:
+        if self.use_reference_policy and not (opsd_enabled(self.config) and not opsd_fixed_teacher(self.config)):
             resource_pool = self.resource_pool_manager.get_resource_pool(Role.RefPolicy)
             ref_policy_cls = RayClassWithInitArgs(self.role_worker_mapping[Role.RefPolicy], config=self.config.actor_rollout_ref, role="ref")
             self.resource_pool_to_cls[resource_pool]["ref"] = ref_policy_cls
@@ -1108,7 +1122,11 @@ class RayPPOTrainer:
             self.critic_wg = all_wg["critic"]
             self.critic_wg.init_model()
 
-        if self.use_reference_policy and not self.ref_in_actor:
+        if (
+            self.use_reference_policy
+            and not self.ref_in_actor
+            and not (opsd_enabled(self.config) and not opsd_fixed_teacher(self.config))
+        ):
             self.ref_policy_wg = all_wg["ref"]
             self.ref_policy_wg.init_model()
 
@@ -1285,6 +1303,10 @@ class RayPPOTrainer:
                     non_tensor_batch_keys_to_pop.append("env_kwargs")
                 if "task_type" in batch.non_tensor_batch:
                     non_tensor_batch_keys_to_pop.append("task_type")
+                attach_opsd_metadata(batch, self.config)
+                for key in batch.non_tensor_batch:
+                    if key.startswith("opsd_") and key not in non_tensor_batch_keys_to_pop:
+                        non_tensor_batch_keys_to_pop.append(key)
                 gen_batch = batch.pop(
                     batch_keys=batch_keys_to_pop,
                     non_tensor_batch_keys=non_tensor_batch_keys_to_pop,
@@ -1435,6 +1457,11 @@ class RayPPOTrainer:
                             )
 
                     if self.use_reference_policy:
+                        ref_input_batch = batch
+                        if opsd_enabled(self.config):
+                            ref_input_batch = build_opsd_teacher_batch(batch, self.tokenizer, self.config)
+                            metrics["opsd/enabled"] = 1.0
+                            metrics["opsd/fixed_teacher"] = 1.0 if opsd_fixed_teacher(self.config) else 0.0
                         # Check if using OPD with top-k KL divergence
                         use_opd_topk = (
                             self.config.algorithm.adv_estimator == AdvantageEstimator.OPD and
@@ -1451,18 +1478,22 @@ class RayPPOTrainer:
                                 if kl_loss_type == "full_reverse":
                                     if use_actor_topk:
                                         # Actor top-k: ref gathers at actor's top-k indices
-                                        batch.batch["kl_topk_indices"] = batch.batch["actor_topk_indices"]
-                                        if not self.ref_in_actor:
-                                            ref_log_prob = self.ref_policy_wg.compute_ref_log_prob_at_indices(batch)
+                                        ref_input_batch.batch["kl_topk_indices"] = batch.batch["actor_topk_indices"]
+                                        if opsd_enabled(self.config) and not opsd_fixed_teacher(self.config):
+                                            ref_log_prob = self.actor_rollout_wg.compute_current_log_prob_at_indices_as_ref(ref_input_batch)
+                                        elif not self.ref_in_actor:
+                                            ref_log_prob = self.ref_policy_wg.compute_ref_log_prob_at_indices(ref_input_batch)
                                         else:
-                                            ref_log_prob = self.actor_rollout_wg.compute_ref_log_prob_at_indices(batch)
+                                            ref_log_prob = self.actor_rollout_wg.compute_ref_log_prob_at_indices(ref_input_batch)
                                     else:
                                         # Ref top-k (default): ref computes its own top-k indices
-                                        batch.meta_info["kl_topk_k"] = kl_topk_k
-                                        if not self.ref_in_actor:
-                                            ref_log_prob = self.ref_policy_wg.compute_ref_log_prob_with_logits(batch)
+                                        ref_input_batch.meta_info["kl_topk_k"] = kl_topk_k
+                                        if opsd_enabled(self.config) and not opsd_fixed_teacher(self.config):
+                                            ref_log_prob = self.actor_rollout_wg.compute_current_log_prob_with_logits_as_ref(ref_input_batch)
+                                        elif not self.ref_in_actor:
+                                            ref_log_prob = self.ref_policy_wg.compute_ref_log_prob_with_logits(ref_input_batch)
                                         else:
-                                            ref_log_prob = self.actor_rollout_wg.compute_ref_log_prob_with_logits(batch)
+                                            ref_log_prob = self.actor_rollout_wg.compute_ref_log_prob_with_logits(ref_input_batch)
                                 else:
                                     raise ValueError(f"Unsupported KL loss type: {kl_loss_type}. We only consider full_reverse KL loss type for now.")
 
@@ -1470,16 +1501,20 @@ class RayPPOTrainer:
                                 if use_opd_topk:
                                     # Compute ref log prob with top-k for true KL divergence
                                     # Pass topk_k via meta_info (DP_COMPUTE_PROTO only accepts DataProto args)
-                                    batch.meta_info["topk_k"] = opd_k
-                                    if not self.ref_in_actor:
-                                        ref_log_prob = self.ref_policy_wg.compute_ref_log_prob_with_topk(batch)
+                                    ref_input_batch.meta_info["topk_k"] = opd_k
+                                    if opsd_enabled(self.config) and not opsd_fixed_teacher(self.config):
+                                        ref_log_prob = self.actor_rollout_wg.compute_current_log_prob_with_topk_as_ref(ref_input_batch)
+                                    elif not self.ref_in_actor:
+                                        ref_log_prob = self.ref_policy_wg.compute_ref_log_prob_with_topk(ref_input_batch)
                                     else:
-                                        ref_log_prob = self.actor_rollout_wg.compute_ref_log_prob_with_topk(batch)
+                                        ref_log_prob = self.actor_rollout_wg.compute_ref_log_prob_with_topk(ref_input_batch)
                                 else:
-                                    if not self.ref_in_actor:
-                                        ref_log_prob = self.ref_policy_wg.compute_ref_log_prob(batch)
+                                    if opsd_enabled(self.config) and not opsd_fixed_teacher(self.config):
+                                        ref_log_prob = self.actor_rollout_wg.compute_current_log_prob_as_ref(ref_input_batch)
+                                    elif not self.ref_in_actor:
+                                        ref_log_prob = self.ref_policy_wg.compute_ref_log_prob(ref_input_batch)
                                     else:
-                                        ref_log_prob = self.actor_rollout_wg.compute_ref_log_prob(batch)
+                                        ref_log_prob = self.actor_rollout_wg.compute_ref_log_prob(ref_input_batch)
                             batch = batch.union(ref_log_prob)
                         
                         # Compute student's log probs for teacher's top-k indices if using OPD topk

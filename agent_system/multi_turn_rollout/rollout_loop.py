@@ -25,6 +25,7 @@ from agent_system.multi_turn_rollout.utils import process_image, to_list_of_dict
 from agent_system.environments import EnvironmentManagerBase
 from typing import List, Dict
 from verl.protocol import pad_dataproto_to_divisor, unpad_dataproto
+from verl.trainer.ppo.opsd_utils import extract_opsd_metadata_sample
 
 class TrajectoryCollector:
     def __init__(self, config, tokenizer: PreTrainedTokenizer, processor=None):
@@ -194,6 +195,7 @@ class TrajectoryCollector:
             'data_source': data_source,
             'task_type': task_type,
         })
+        row_dict.update(extract_opsd_metadata_sample(gen_batch, item))
 
         if self.config.data.get('return_raw_chat', False):
             row_dict['raw_prompt'] = chat.tolist()

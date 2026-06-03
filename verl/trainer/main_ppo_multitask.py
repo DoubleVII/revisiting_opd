@@ -138,7 +138,11 @@ class TaskRunner:
             mapping[Role.RewardModel] = global_pool_id
 
         # use reference model
-        if config.algorithm.use_kl_in_reward or config.actor_rollout_ref.actor.use_kl_loss:
+        opsd_dynamic_teacher = (
+            config.algorithm.get("opsd", {}).get("enable", False)
+            and not config.algorithm.get("opsd", {}).get("fixed_teacher", True)
+        )
+        if (config.algorithm.use_kl_in_reward or config.actor_rollout_ref.actor.use_kl_loss) and not opsd_dynamic_teacher:
             # Check if multi-task mode is enabled
             if hasattr(config, 'multitask') and config.multitask.get('enable', False) and \
             (config.algorithm.adv_estimator == 'opd' or config.algorithm.adv_estimator == 'placeholder'):

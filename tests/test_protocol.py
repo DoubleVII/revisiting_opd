@@ -48,6 +48,18 @@ def test_union_tensor_dict():
         union_numpy_dict(a, b_)
 
 
+def test_union_tensor_dict_unlocks_before_adding_new_key():
+    data1 = TensorDict({"obs": torch.ones(2)}, batch_size=[2])
+    data2 = TensorDict({"ref_log_prob": torch.zeros(2)}, batch_size=[2])
+    data1.lock_()
+
+    data = union_tensor_dict(data1, data2)
+
+    assert "ref_log_prob" in data.keys()
+    assert torch.equal(data["ref_log_prob"], torch.zeros(2))
+    assert not data.is_locked
+
+
 def test_tensor_dict_constructor():
     obs = torch.randn(100, 10)
     act = torch.randn(100, 10, 3)
